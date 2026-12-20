@@ -1,0 +1,278 @@
+--- sys/netgraph/bluetooth/drivers/ubt/ng_ubt_intel.c.orig	2026-12-06 16:09:33.872840000 +0200
++++ sys/netgraph/bluetooth/drivers/ubt/ng_ubt_intel.c	2026-12-06 16:09:33.873976000 +0200
+@@ -96,7 +96,7 @@
+ 	{ USB_VPI(USB_VENDOR_INTEL2, 0x0a2b, UBT_INTEL_DEVICE_8260) },
+ 	{ USB_VPI(USB_VENDOR_INTEL2, 0x0aaa, UBT_INTEL_DEVICE_8260) },
+ 	{ USB_VPI(USB_VENDOR_INTEL2, 0x0025, UBT_INTEL_DEVICE_8260) },
+-	{ USB_VPI(USB_VENDOR_INTEL2, 0x0026, UBT_INTEL_DEVICE_8260) },
++	{ USB_VPI(USB_VENDOR_INTEL2, 0x0026, UBT_INTEL_DEVICE_9260) }, /* AX201: TLV fw */
+ 	{ USB_VPI(USB_VENDOR_INTEL2, 0x0029, UBT_INTEL_DEVICE_8260) },
+ 	/* Intel Wireless 9260/9560 and successors */
+ 	{ USB_VPI(USB_VENDOR_INTEL2, 0x0032, UBT_INTEL_DEVICE_9260) },
+--- sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c.orig	2026-12-06 16:26:59.592205000 +0200
++++ sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c	2026-12-06 16:27:06.214154000 +0200
+@@ -156,6 +156,16 @@
+ SYSCTL_INT(_net_bluetooth, OID_AUTO, usb_isoc_enable, CTLFLAG_RWTUN | CTLFLAG_MPSAFE,
+     &ng_usb_isoc_enable, 0, "enable isochronous transfers");
+ 
++/*
++ * Alternate setting for the isochronous (SCO) interface.  -1 selects the
++ * setting with the largest packet size (old behaviour).  A single CVSD
++ * 16-bit voice channel needs alt setting 2 (17 bytes/frame), like Linux.
++ */
++static int ng_usb_isoc_alt = -1;
++
++SYSCTL_INT(_net_bluetooth, OID_AUTO, usb_isoc_alt, CTLFLAG_RWTUN | CTLFLAG_MPSAFE,
++    &ng_usb_isoc_alt, 0, "isochronous interface alternate setting (-1 = largest)");
++
+ /* Queue length */
+ static const struct ng_parse_struct_field	ng_ubt_node_qlen_type_fields[] =
+ {
+@@ -773,6 +783,11 @@
+ 		}
+ 	}
+ 
++	if (ng_usb_isoc_alt >= 0 && wMaxPacketSize > 0) {
++		alt_index = ng_usb_isoc_alt;
++		UBT_INFO(sc, "using isoc alternate setting %d\n", alt_index);
++	}
++
+ 	/* Set alt configuration on interface #1 only if we found it */
+ 	if (wMaxPacketSize > 0 &&
+ 	    usbd_set_alt_interface_index(uaa->device, iface_index[1], alt_index)) {
+--- sys/netgraph/bluetooth/include/ng_hci.h.orig	2026-12-06 16:36:30.952176000 +0200
++++ sys/netgraph/bluetooth/include/ng_hci.h	2026-12-06 16:36:45.438223000 +0200
+@@ -744,6 +744,18 @@
+ 	u_int16_t	con_handle; /* connection handle */
+ 	u_int16_t	pkt_type;   /* packet type */
+ } __attribute__ ((packed)) ng_hci_add_sco_con_cp;
++/* No return parameter(s) */
++
++#define NG_HCI_OCF_SETUP_SYNC_CON		0x0028
++typedef struct {
++	u_int16_t	con_handle;     /* ACL connection handle */
++	u_int32_t	tx_bandwidth;   /* bytes per second */
++	u_int32_t	rx_bandwidth;   /* bytes per second */
++	u_int16_t	max_latency;    /* ms, 0xffff = don't care */
++	u_int16_t	voice_setting;
++	u_int8_t	retrans_effort; /* 0xff = don't care */
++	u_int16_t	pkt_type;       /* SCO/eSCO packet types */
++} __attribute__ ((packed)) ng_hci_setup_sync_con_cp;
+ /* No return parameter(s) */
+ 
+ #define NG_HCI_OCF_ACCEPT_CON			0x0009
+@@ -2086,6 +2098,19 @@
+ 	u_int8_t	page_scan_rep_mode; /* page scan repetition mode */
+ } __attribute__ ((packed)) ng_hci_page_scan_rep_mode_change_ep;
+ 
++#define NG_HCI_EVENT_SYNC_CON_COMPL		0x2c
++typedef struct {
++	u_int8_t	status;          /* 0x00 - success */
++	u_int16_t	con_handle;      /* connection handle */
++	bdaddr_t	bdaddr;          /* remote unit address */
++	u_int8_t	link_type;       /* 0x00 - SCO, 0x02 - eSCO */
++	u_int8_t	tx_interval;
++	u_int8_t	retrans_window;
++	u_int16_t	rx_pkt_len;
++	u_int16_t	tx_pkt_len;
++	u_int8_t	air_mode;
++} __attribute__ ((packed)) ng_hci_sync_con_compl_ep;
++
+ #define	NG_HCI_EVENT_IO_CAPABILITY_REQUEST	0x31
+ typedef struct {
+ 	bdaddr_t	bdaddr;
+--- sys/netgraph/bluetooth/hci/ng_hci_ulpi.c.orig	2026-12-06 16:36:30.953024000 +0200
++++ sys/netgraph/bluetooth/hci/ng_hci_ulpi.c	2026-12-06 16:36:45.444924000 +0200
+@@ -323,7 +323,7 @@
+ {
+ 	struct sco_con_req {
+ 		ng_hci_cmd_pkt_t	 hdr;
+-		ng_hci_add_sco_con_cp	 cp;
++		ng_hci_setup_sync_con_cp cp;
+ 	} __attribute__ ((packed))	*req = NULL;
+ 	ng_hci_lp_con_req_ep		*ep = NULL;
+ 	ng_hci_unit_con_p		 acl_con = NULL, sco_con = NULL;
+@@ -442,23 +442,21 @@
+ 	req->hdr.type = NG_HCI_CMD_PKT;
+ 	req->hdr.length = sizeof(req->cp);
+ 	req->hdr.opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL,
+-					NG_HCI_OCF_ADD_SCO_CON));
++					NG_HCI_OCF_SETUP_SYNC_CON));
+ 
++	/*
++	 * Use Setup_Synchronous_Connection (Bluetooth 1.2+) instead of the
++	 * deprecated Add_SCO_Connection, which modern controllers (e.g. Intel
++	 * AX201) reject with "Unknown HCI Command".  CVSD, 64 kbit/s, allow
++	 * HV1-3 and EV3, but no EDR eSCO packets (bits 6-9 set = not allowed).
++	 */
+ 	req->cp.con_handle = htole16(acl_con->con_handle);
+-
+-	req->cp.pkt_type = NG_HCI_PKT_HV1;
+-	if (unit->features[1] & NG_HCI_LMP_HV2_PKT)
+-		req->cp.pkt_type |= NG_HCI_PKT_HV2;
+-	if (unit->features[1] & NG_HCI_LMP_HV3_PKT)
+-		req->cp.pkt_type |= NG_HCI_PKT_HV3;
+-
+-	req->cp.pkt_type &= unit->packet_mask;
+-	if ((req->cp.pkt_type & (NG_HCI_PKT_HV1|
+-				 NG_HCI_PKT_HV2|
+-				 NG_HCI_PKT_HV3)) == 0)
+-		req->cp.pkt_type = NG_HCI_PKT_HV1;
+-
+-	req->cp.pkt_type = htole16(req->cp.pkt_type);
++	req->cp.tx_bandwidth = htole32(8000);
++	req->cp.rx_bandwidth = htole32(8000);
++	req->cp.max_latency = htole16(0xffff);
++	req->cp.voice_setting = htole16(0x0060);
++	req->cp.retrans_effort = 0xff;
++	req->cp.pkt_type = htole16(0x03cf);
+ 
+ 	/* 
+ 	 * Adust connection state
+--- sys/netgraph/bluetooth/hci/ng_hci_evnt.c.orig	2026-12-06 16:36:30.953940000 +0200
++++ sys/netgraph/bluetooth/hci/ng_hci_evnt.c	2026-12-06 16:36:58.136656000 +0200
+@@ -61,6 +61,7 @@
+ 
+ static int inquiry_result             (ng_hci_unit_p, struct mbuf *);
+ static int con_compl                  (ng_hci_unit_p, struct mbuf *);
++static int sync_con_compl             (ng_hci_unit_p, struct mbuf *);
+ static int con_req                    (ng_hci_unit_p, struct mbuf *);
+ static int discon_compl               (ng_hci_unit_p, struct mbuf *);
+ static int encryption_change          (ng_hci_unit_p, struct mbuf *);
+@@ -137,6 +138,10 @@
+ 		error = con_compl(unit, event);
+ 		break;
+ 
++	case NG_HCI_EVENT_SYNC_CON_COMPL:
++		error = sync_con_compl(unit, event);
++		break;
++
+ 	case NG_HCI_EVENT_CON_REQ:
+ 		error = con_req(unit, event);
+ 		break;
+@@ -242,7 +247,12 @@
+ 	if (count > 0) {
+ 		count = send_data_packets(unit, NG_HCI_LINK_SCO, count);
+ 		NG_HCI_STAT_SCO_SENT(unit->stat, count);
+-		NG_HCI_BUFF_SCO_USE(unit->buffer, count);
++		/*
++		 * SCO flow control is disabled (default, and SCO goes over
++		 * isochronous USB endpoints), so the controller never reports
++		 * completed SCO packets.  Do not consume SCO buffers, otherwise
++		 * SCO transmission stops after num_sco_pkts packets.
++		 */
+ 	}
+ } /* ng_hci_send_data */
+ 
+@@ -883,6 +893,37 @@
+ 	return (error);
+ } /* con_req */
+ 
++/*
++ * Synchronous_Connection_Complete event (reply to Setup_Synchronous_Connection).
++ * The first fields match Connection_Complete, so rewrite the event in place
++ * (eSCO is handled as SCO by the upper layers) and reuse con_compl().
++ */
++static int
++sync_con_compl(ng_hci_unit_p unit, struct mbuf *event)
++{
++	ng_hci_sync_con_compl_ep	*ep = NULL;
++	ng_hci_con_compl_ep		*cp = NULL;
++
++	NG_HCI_M_PULLUP(event, sizeof(*ep));
++	if (event == NULL)
++		return (ENOBUFS);
++
++	ep = mtod(event, ng_hci_sync_con_compl_ep *);
++
++	NG_HCI_INFO(
++"%s: %s - sync connection complete, status=%#x, handle=%d, link=%d, " \
++"air_mode=%d, rx_len=%d, tx_len=%d\n",
++		__func__, NG_NODE_NAME(unit->node), ep->status,
++		le16toh(ep->con_handle), ep->link_type, ep->air_mode,
++		le16toh(ep->rx_pkt_len), le16toh(ep->tx_pkt_len));
++
++	cp = mtod(event, ng_hci_con_compl_ep *);
++	cp->link_type = NG_HCI_LINK_SCO;
++	cp->encryption_mode = NG_HCI_ENCRYPTION_MODE_NONE;
++
++	return (con_compl(unit, event));
++} /* sync_con_compl */
++
+ /* Disconnect complete event */
+ static int
+ discon_compl(ng_hci_unit_p unit, struct mbuf *event)
+--- sys/netgraph/bluetooth/hci/ng_hci_cmds.c.orig	2026-12-06 16:36:30.954890000 +0200
++++ sys/netgraph/bluetooth/hci/ng_hci_cmds.c	2026-12-06 16:37:09.944849000 +0200
+@@ -961,6 +961,26 @@
+ 		break;
+ 
+ 	case NG_HCI_OCF_ADD_SCO_CON:
++		break;
++
++	case NG_HCI_OCF_SETUP_SYNC_CON:
++		/*
++		 * If the controller rejected the request, fail the pending
++		 * SCO connection right away instead of leaving it in
++		 * W4_CONN_COMPLETE state.
++		 */
++		if (ep->status != 0) {
++			ng_hci_unit_con_p con;
++
++			LIST_FOREACH(con, &unit->con_list, next)
++				if (con->link_type == NG_HCI_LINK_SCO &&
++				    con->state == NG_HCI_CON_W4_CONN_COMPLETE)
++					break;
++			if (con != NULL && ng_hci_con_untimeout(con) == 0) {
++				ng_hci_lp_con_cfm(con, ep->status);
++				ng_hci_free_con(con);
++			}
++		}
+ 		break;
+ 
+ 	case NG_HCI_OCF_ACCEPT_CON:
+--- lib/virtual_oss/bt/bt.c.orig	2026-12-06 16:30:04.614589000 +0200
++++ lib/virtual_oss/bt/bt.c	2026-12-06 16:30:04.621912000 +0200
+@@ -45,6 +45,7 @@
+ 
+ #include "avdtp_signal.h"
+ #include "bt.h"
++#include "hfp.h"
+ 
+ #define	DPRINTF(...) printf("backend_bt: " __VA_ARGS__)
+ 
+@@ -618,6 +619,9 @@
+ {
+ 	struct bt_config *cfg = pbe->arg;
+ 	int retval;
++
++	if (hfp_match(devname))
++		return (hfp_open(pbe, 0, devname, samplerate, pchannels, pformat));
+ 
+ 	bt_init_cfg(cfg);
+ 
+@@ -635,6 +639,9 @@
+ 	struct bt_config *cfg = pbe->arg;
+ 	int retval;
+ 
++	if (hfp_match(devname))
++		return (hfp_open(pbe, 1, devname, samplerate, pchannels, pformat));
++
+ 	bt_init_cfg(cfg);
+ 
+ 	retval = bt_open(pbe, devname, samplerate, bufsize, pchannels, pformat,
+--- lib/virtual_oss/bt/Makefile.orig	2026-12-06 16:30:04.615446000 +0200
++++ lib/virtual_oss/bt/Makefile	2026-12-06 16:30:04.623233000 +0200
+@@ -2,9 +2,10 @@
+ 
+ SRCS=		bt.c \
+ 		avdtp.c \
+-		sbc_encode.c
++		sbc_encode.c \
++		hfp.c
+ 
+-LIBADD=		bluetooth sdp
++LIBADD=		bluetooth sdp m pthread
+ 
+ .if defined(HAVE_LIBAV)
+ CFLAGS+=	-I${LOCALBASE:U/usr/local}/include -DHAVE_LIBAV

@@ -1,0 +1,13 @@
+--- /etc/rc.d/bluetooth.orig	2026-12-06 16:31:25.503310000 +0200
++++ /etc/rc.d/bluetooth	2026-12-06 16:31:32.201098000 +0200
+@@ -125,6 +125,10 @@
+ 
+ 	ngctl connect ${dev}l2cap: btsock_l2c: l2c ${dev}l2c \
+ 		> /dev/null 2>&1 || return 1
++
++	# Connect HCI node to the SCO sockets layer (voice / HFP)
++	ngctl connect ${dev}hci: btsock_sco: sco ${dev}sco \
++		> /dev/null 2>&1
+ 
+ 	# Initilalize HCI node
+ 	for loop in 1 2 3
