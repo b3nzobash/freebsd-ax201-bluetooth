@@ -45,7 +45,7 @@ If you only need Bluetooth to work (no headset mic), the one-line
 
 ```sh
 pkg install iwmbt-firmware
-git clone <this repo> && cd freebsd-ax201-bluetooth
+git clone https://github.com/b3nzobash/freebsd-ax201-bluetooth && cd freebsd-ax201-bluetooth
 sudo sh rebuild.sh
 sudo reboot
 ```
