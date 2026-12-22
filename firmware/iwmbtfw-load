@@ -1,0 +1,83 @@
+#!/bin/sh
+#
+# Robust Intel Bluetooth firmware loader, run by devd (/etc/devd/iwmbtfw.conf)
+# instead of plain iwmbtfw.
+#
+# Why: the USB stack sends the devd ATTACH event (usb_alloc_device) BEFORE it
+# probes drivers (usb_probe_and_attach), so iwmbtfw started from devd races
+# the ng_ubt_intel probe: both send HCI 0xfc05 over the same control/interrupt
+# endpoints, replies get stolen ("ng_ubt: HCI command 0xfc05 timed out") and a
+# command injected in the middle of the secure-boot download wedges the AX201
+# bootloader until the port is power-cycled.  Seen after resume and at boot.
+#
+# What it does: serialises runs (lockf), waits for the kernel probe to finish
+# (its HCI timeout is 2 s), runs iwmbtfw, checks that ubt really attached and
+# otherwise power-cycles the port and retries.  Everything goes to syslog
+# (tag iwmbtfw-load).
+
+cdev="$1"
+fwdir=/usr/local/share/iwmbt-firmware
+lock=/var/run/iwmbtfw-load.lock
+tries=4
+
+case "$cdev" in
+ugen[0-9]*.[0-9]*) ;;
+*) logger -t iwmbtfw-load "bad device '$cdev'"; exit 1 ;;
+esac
+
+if [ -z "$IWMBTFW_LOAD_LOCKED" ]; then
+	IWMBTFW_LOAD_LOCKED=1 exec /usr/bin/lockf -k -t 180 "$lock" "$0" "$@"
+fi
+
+log() { logger -t iwmbtfw-load "$cdev: $*"; }
+present() { usbconfig -d "$cdev" >/dev/null 2>&1; }
+attached() { usbconfig -d "$cdev" show_ifdrv 2>/dev/null | grep -q ': ubt[0-9]'; }
+wait_attached() {	# $1 = seconds
+	i=0
+	while [ $i -lt "$1" ]; do
+		attached && return 0
+		sleep 1; i=$((i + 1))
+	done
+	return 1
+}
+power_cycle() {
+	log "power-cycling the port"
+	usbconfig -d "$cdev" power_off >/dev/null 2>&1
+	sleep 2
+	usbconfig -d "$cdev" power_on >/dev/null 2>&1
+	sleep 4
+}
+
+# Let the in-kernel ng_ubt_intel probe finish before we touch the device.
+sleep 3
+
+n=1
+while [ $n -le $tries ]; do
+	if ! present; then
+		log "device gone, nothing to do"
+		exit 0
+	fi
+	if attached; then
+		[ $n -gt 1 ] && log "ubt attached"
+		exit 0
+	fi
+
+	out=$(/usr/sbin/iwmbtfw -d "$cdev" -f "$fwdir" 2>&1)
+	rc=$?
+	log "try $n: iwmbtfw rc=$rc: $(echo "$out" | grep -vE '^iwmbt_dump' | tail -2 | tr '\n' ' ')"
+
+	if [ $rc -eq 0 ]; then
+		# iwmbtfw resets the device; the kernel re-probes and attaches ubt.
+		if wait_attached 10; then
+			log "firmware loaded, ubt attached"
+			exit 0
+		fi
+		log "firmware reported loaded but ubt did not attach"
+	fi
+
+	power_cycle
+	n=$((n + 1))
+done
+
+log "giving up after $tries tries"
+exit 1

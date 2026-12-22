@@ -25,7 +25,29 @@ done
 kldxref /boot/kernel
 (cd lib/virtual_oss/bt && make MAKEOBJDIRPREFIX=$O obj all)
 install -m 444 $O/usr/src/lib/virtual_oss/bt/voss_bt.so /usr/local/lib/virtual_oss/
+# voss_bt.so belongs to the virtual_oss_bluetooth package: keep pkg upgrade
+# from silently putting the stock one (no HFP) back
+if pkg info -e virtual_oss_bluetooth; then
+	pkg lock -y virtual_oss_bluetooth || true
+fi
 
 grep -q btsock_sco /etc/rc.d/bluetooth || patch /etc/rc.d/bluetooth < "$REPO/patches/rc.d-bluetooth.diff"
 grep -q usb_isoc_alt /boot/loader.conf || echo 'net.bluetooth.usb_isoc_alt=2' >> /boot/loader.conf
+
+# Firmware loading race: devd starts iwmbtfw before the kernel has finished
+# probing the adapter, both talk to it at once and it can hang ("HCI command
+# 0xfc05 timed out"). Load ng_ubt from the loader so the boot probe comes
+# first, and run iwmbtfw through a wrapper that waits, checks and retries.
+grep -q '^ng_ubt_load=' /boot/loader.conf || echo 'ng_ubt_load="YES"' >> /boot/loader.conf
+install -m 555 "$REPO/firmware/iwmbtfw-load" /usr/local/libexec/iwmbtfw-load
+D=/etc/devd/iwmbtfw.conf
+if [ -f $D ] && ! grep -q iwmbtfw-load $D; then
+	[ -f $D.orig ] || cp -p $D $D.orig
+	sed -i '' 's|action[[:space:]]*"/usr/sbin/iwmbtfw [^"]*";|action "/usr/local/libexec/iwmbtfw-load $cdev \&";|' $D
+	if grep -q iwmbtfw-load $D; then
+		service devd restart
+	else
+		echo "WARNING: could not update $D, firmware loading race not fixed"
+	fi
+fi
 echo "Done. Reboot (ng_hci can't be reloaded while Bluetooth sockets are in use)."
