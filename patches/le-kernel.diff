@@ -1,0 +1,1013 @@
+--- a/sys/netgraph/bluetooth/hci/ng_hci_cmds.c
++++ b/sys/netgraph/bluetooth/hci/ng_hci_cmds.c
+@@ -250,6 +250,24 @@
+ 			NG_HCI_OGF(ep->opcode), NG_HCI_OCF(ep->opcode), 
+ 			*mtod(e, u_int8_t *));
+ 
++		/*
++		 * LE Create Connection Cancel with nothing to cancel
++		 * (Command Disallowed, Vol 4 Part E, 7.8.13): no initiation
++		 * is pending, whatever the node thought. Its LE Connection
++		 * Complete event came first, or was lost; either way the
++		 * next may start, rather than requests waiting for an event
++		 * that will not come.
++		 */
++		if (NG_HCI_OGF(ep->opcode) == NG_HCI_OGF_LE &&
++		    NG_HCI_OCF(ep->opcode) ==
++		    NG_HCI_OCF_LE_CREATE_CONNECTION_CANCEL &&
++		    *mtod(e, u_int8_t *) == NG_HCI_ERR_CMD_DISALLOWED &&
++		    unit->le_initiating && !ng_hci_le_create_queued(unit)) {
++			unit->le_initiating = 0;
++			unit->le_background = 0;
++			ng_hci_le_initiate(unit, 1);
++		}
++
+ 		NG_FREE_M(cp);
+ 		NG_FREE_M(e);
+ 	}
+@@ -655,6 +673,7 @@
+ 		NG_HCI_BUFF_SCO_FREE(unit->buffer, size);
+ 
+ 		unit->state &= ~NG_HCI_UNIT_INITED;
++		ng_hci_le_reset(unit);
+ 		} break;
+ 
+ 	default:
+@@ -873,6 +892,68 @@
+ 
+ }
+ 
++/*
++ * The controller refused an LE Create Connection (Command Status with an
++ * error; Vol 4 Part E, 7.8.12): no LE Connection Complete event follows.
++ * Fail the request at once rather than at its timeout, or forget the
++ * background initiation (not tried again until the next LE Connection
++ * Complete event or auto-connect setting, so a controller that keeps
++ * refusing it does not loop). A refused command from the RAW hook is not
++ * ours: nothing changes.
++ */
++static void
++le_create_connection_refused(ng_hci_unit_p unit, int status,
++    struct mbuf **mcpp)
++{
++	ng_hci_le_create_connection_cp	*cp = NULL;
++	ng_hci_unit_con_p		 con = NULL;
++	int				 link_type;
++
++	if (*mcpp == NULL || (*mcpp)->m_pkthdr.len < sizeof(*cp))
++		return;
++	NG_HCI_M_PULLUP(*mcpp, sizeof(*cp));
++	if (*mcpp == NULL)
++		return;
++	cp = mtod(*mcpp, ng_hci_le_create_connection_cp *);
++
++	NG_HCI_WARN(
++"%s: %s - LE Create Connection refused, status=%#x, filter policy=%d\n",
++		__func__, NG_NODE_NAME(unit->node), status, cp->filter_policy);
++
++	if (cp->filter_policy != 0) {
++		/* As in le_connection_complete(): off, not retried at once. */
++		if (unit->le_initiating && unit->le_background) {
++			unit->le_initiating = 0;
++			unit->le_background = 0;
++		}
++		unit->le_autoconnect = 0;
++		return;
++	}
++
++	link_type = (cp->peer_addr_type)? NG_HCI_LINK_LE_RANDOM :
++	    NG_HCI_LINK_LE_PUBLIC;
++	LIST_FOREACH(con, &unit->con_list, next)
++		if (con->link_type == link_type &&
++		    con->state == NG_HCI_CON_W4_CONN_COMPLETE &&
++		    !(con->flags & NG_HCI_CON_LE_DEFERRED) &&
++		    bcmp(&con->bdaddr, &cp->peer_addr, sizeof(bdaddr_t)) == 0)
++			break;
++	if (con == NULL)
++		return;
++
++	unit->le_initiating = 0;
++	if (ng_hci_con_untimeout(con) == 0) {
++		ng_hci_lp_con_cfm(con, status);
++		ng_hci_free_con(con);
++	}
++	/*
++	 * Else the timeout is already queued: it fails the request, and
++	 * would cancel an initiation that is not there (harmless).
++	 */
++
++	ng_hci_le_initiate(unit, 1);
++}
++
+ static int
+ process_le_status(ng_hci_unit_p unit,ng_hci_command_status_ep *ep,
+ 		struct mbuf *mcp)
+@@ -881,6 +962,10 @@
+ 
+ 	switch (NG_HCI_OCF(ep->opcode)){
+ 	case NG_HCI_OCF_LE_CREATE_CONNECTION:
++		if (ep->status != 0)
++			le_create_connection_refused(unit, ep->status, &mcp);
++		break;
++
+ 	case NG_HCI_OCF_LE_CONNECTION_UPDATE:
+ 	case NG_HCI_OCF_LE_READ_REMOTE_USED_FEATURES:
+ 	case NG_HCI_OCF_LE_START_ENCRYPTION:
+--- a/sys/netgraph/bluetooth/hci/ng_hci_evnt.c
++++ b/sys/netgraph/bluetooth/hci/ng_hci_evnt.c
+@@ -484,22 +484,53 @@
+ 
+ 	ng_hci_le_connection_complete_ep	*ep = NULL;
+ 	ng_hci_unit_con_p	 con = NULL;
+-	int link_type;
++	int link_type, background;
+ 	uint8_t uclass[3] = {0,0,0};//dummy uclass
+ 
++	/*
++	 * Whatever initiated it, the controller's pending LE Create
++	 * Connection has ended (Vol 4 Part E, 7.8.12, 7.8.13), even if this
++	 * event cannot be read.
++	 */
++	background = unit->le_initiating && unit->le_background;
++	unit->le_initiating = 0;
++	unit->le_background = 0;
++
+ 	NG_HCI_M_PULLUP(event, sizeof(*ep));
+-	if (event == NULL)
++	if (event == NULL) {
++		ng_hci_le_initiate(unit, 0);
+ 		return (ENOBUFS);
++	}
+ 
+ 	ep = mtod(event, ng_hci_le_connection_complete_ep *);
+ 	link_type = (ep->address_type)? NG_HCI_LINK_LE_RANDOM :
+ 	  NG_HCI_LINK_LE_PUBLIC;
++
+ 	/*
++	 * The background connection failed (other than by our cancel):
++	 * switch auto-connect off rather than retry at once, which a
++	 * controller failing the same way again would turn into a loop.
++	 * The user space that set it (hcsecd) sets it again on its next
++	 * check.
++	 */
++	if (background && ep->status != 0 &&
++	    ep->status != NG_HCI_ERR_UNKNOWN_CON_ID) {
++		NG_HCI_WARN(
++"%s: %s - LE auto-connect failed, status=%#x; switched off\n",
++			__func__, NG_NODE_NAME(unit->node), ep->status);
++		unit->le_autoconnect = 0;
++	}
++
++	/*
+ 	 * Find the first connection descriptor that matches the following:
+ 	 *
+ 	 * 1) con->link_type == link_type
+ 	 * 2) con->state == NG_HCI_CON_W4_CONN_COMPLETE
+ 	 * 3) con->bdaddr == ep->address
++	 *
++	 * A request still deferred (not sent) is satisfied by a connection
++	 * that the background initiation made to the same device, but a
++	 * failure is not its own.
+ 	 */
+ 	LIST_FOREACH(con, &unit->con_list, next)
+ 		if (con->link_type == link_type &&
+@@ -507,6 +538,13 @@
+ 		    bcmp(&con->bdaddr, &ep->address, sizeof(bdaddr_t)) == 0)
+ 			break;
+ 
++	if (con != NULL && (con->flags & NG_HCI_CON_LE_DEFERRED)) {
++		if (ep->status != 0)
++			con = NULL;
++		else
++			con->flags &= ~NG_HCI_CON_LE_DEFERRED;
++	}
++
+ 	/*
+ 	 * Two possible cases:
+ 	 *
+@@ -516,12 +554,14 @@
+ 	 *    then timeout message already went into node's queue. In this case
+ 	 *    ignore Connection_Complete event and let timeout deal with it.
+ 	 *
+-	 * 2) We do not have connection descriptor. That means upper layer
+-	 *    nas not requested this connection , (less likely) we gave up
+-	 *    on this connection (timeout) or as node act as slave role.
+-	 *    The most likely scenario is that
+-	 *    we have received LE_Create_Connection command 
+-	 *    from the RAW hook
++	 * 2) We do not have connection descriptor. Upper layers did not
++	 *    request this connection: the background initiation made it
++	 *    (LE auto-connect), an LE_Create_Connection command came from the
++	 *    RAW hook, or we gave up on a request just as it completed.
++	 *    Announce it to the upper layer (LP_ConnectInd) and confirm it
++	 *    at once: an LE connection has no accept step. With
++	 *    NG_HCI_CON_NOTIFY_ACL set, LP_ConnectCfm carries the
++	 *    connection handle up, which L2CAP needs to use the link.
+ 	 */
+ 
+ 	if (con == NULL) {
+@@ -534,13 +574,10 @@
+ 			goto out;
+ 		}
+ 
+-		con->state = NG_HCI_CON_W4_LP_CON_RSP;
+-		ng_hci_con_timeout(con);
+-
+ 		bcopy(&ep->address, &con->bdaddr, sizeof(con->bdaddr));
++		con->flags |= NG_HCI_CON_NOTIFY_ACL;
+ 		error = ng_hci_lp_con_ind(con, uclass);
+ 		if (error != 0) {
+-			ng_hci_con_untimeout(con);
+ 			ng_hci_free_con(con);
+ 			goto out;
+ 		}
+@@ -555,6 +592,8 @@
+ 
+ 	con->con_handle = NG_HCI_CON_HANDLE(le16toh(ep->handle));
+ 	con->encryption_mode = NG_HCI_ENCRYPTION_MODE_NONE;
++	/* Central or Peripheral (Vol 4 Part E, 7.7.65.1), for GET_CON_LIST */
++	con->role = ep->role;
+ 
+ 	ng_hci_lp_con_cfm(con, ep->status);
+ 
+@@ -573,6 +612,9 @@
+ 
+ out:
+ 	NG_FREE_M(event);
++
++	/* The next deferred request, or the background connection again. */
++	ng_hci_le_initiate(unit, 1);
+ 
+ 	return (error);
+ 
+--- a/sys/netgraph/bluetooth/hci/ng_hci_main.c
++++ b/sys/netgraph/bluetooth/hci/ng_hci_main.c
+@@ -635,6 +635,35 @@
+ 				*((ng_hci_node_role_switch_ep *)(msg->data));
+ 			break;
+ 
++		case NGM_HCI_NODE_GET_LE_AUTOCONNECT:
++			NG_MKRESPONSE(rsp, msg, sizeof(unit->le_autoconnect),
++				M_NOWAIT);
++			if (rsp == NULL) {
++				error = ENOMEM;
++				break;
++			}
++
++			*((ng_hci_node_le_autoconnect_ep *)(rsp->data)) =
++				unit->le_autoconnect;
++			break;
++
++		case NGM_HCI_NODE_SET_LE_AUTOCONNECT:
++			if (msg->header.arglen !=
++					sizeof(ng_hci_node_le_autoconnect_ep)) {
++				error = EMSGSIZE;
++				break;
++			}
++
++			if ((unit->state & NG_HCI_UNIT_READY) !=
++					NG_HCI_UNIT_READY) {
++				error = ENXIO;
++				break;
++			}
++
++			error = ng_hci_le_set_autoconnect(unit,
++			    *((ng_hci_node_le_autoconnect_ep *)(msg->data)));
++			break;
++
+ 		default:
+ 			error = EINVAL;
+ 			break;
+@@ -681,6 +710,11 @@
+ 
+ 		case NGM_HCI_LP_QOS_REQ:
+ 			error = ng_hci_lp_qos_req(unit, item, lasthook);
++			break;
++
++		case NGM_HCI_LP_LE_CON_UPDATE_REQ:
++			error = ng_hci_lp_le_con_update_req(unit, item,
++			    lasthook);
+ 			break;
+ 
+ 		default:
+--- a/sys/netgraph/bluetooth/hci/ng_hci_misc.c
++++ b/sys/netgraph/bluetooth/hci/ng_hci_misc.c
+@@ -166,6 +166,8 @@
+ 
+ 	/* Clean up neighbors list */
+ 	ng_hci_flush_neighbor_cache(unit);
++
++	ng_hci_le_reset(unit);
+ } /* ng_hci_unit_clean */
+ 
+ /*
+--- a/sys/netgraph/bluetooth/hci/ng_hci_ulpi.c
++++ b/sys/netgraph/bluetooth/hci/ng_hci_ulpi.c
+@@ -483,13 +483,8 @@
+ static int
+ ng_hci_lp_le_con_req(ng_hci_unit_p unit, item_p item, hook_p hook, int link_type)
+ {
+-	struct acl_con_req {
+-		ng_hci_cmd_pkt_t	 hdr;
+-		ng_hci_le_create_connection_cp	 cp;
+-	} __attribute__ ((packed))	*req = NULL;
+ 	ng_hci_lp_con_req_ep		*ep = NULL;
+ 	ng_hci_unit_con_p		 con = NULL;
+-	struct mbuf			*m = NULL;
+ 	int				 error = 0;
+ 
+ 	ep = (ng_hci_lp_con_req_ep *)(NGI_MSG(item)->data);
+@@ -598,61 +593,28 @@
+ 
+ 	bcopy(&ep->bdaddr, &con->bdaddr, sizeof(con->bdaddr));
+ 
+-	/* 
+-	 * Create HCI command 
++	/*
++	 * Adjust connection state. The LE Create Connection command goes
++	 * out when no other one is pending (ng_hci_le_initiate): a
++	 * background one is cancelled first.
+ 	 */
+ 
+-	MGETHDR(m, M_NOWAIT, MT_DATA);
+-	if (m == NULL) {
+-		ng_hci_free_con(con);
+-		error = ENOBUFS;
+-		goto out;
+-	}
+-
+-	m->m_pkthdr.len = m->m_len = sizeof(*req);
+-	req = mtod(m, struct acl_con_req *);
+-	req->hdr.type = NG_HCI_CMD_PKT;
+-	req->hdr.length = sizeof(req->cp);
+-	req->hdr.opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LE,
+-					NG_HCI_OCF_LE_CREATE_CONNECTION));
+-
+-	bcopy(&ep->bdaddr, &req->cp.peer_addr, sizeof(req->cp.peer_addr));
+-	req->cp.own_address_type = 0;
+-	req->cp.peer_addr_type = (link_type == NG_HCI_LINK_LE_RANDOM)? 1:0;
+-	req->cp.scan_interval = htole16(4);
+-	req->cp.scan_window = htole16(4);
+-	req->cp.filter_policy = 0;
+-	req->cp.conn_interval_min = htole16(0xf);
+-	req->cp.conn_interval_max = htole16(0xf);
+-	req->cp.conn_latency = htole16(0);
+-	req->cp.supervision_timeout = htole16(0xc80);
+-	req->cp.min_ce_length = htole16(1);
+-	req->cp.max_ce_length = htole16(1);
+-	/* 
+-	 * Adust connection state 
+-	 */
+-
+ 	if (hook != unit->sco)
+ 		con->flags |= NG_HCI_CON_NOTIFY_ACL;
+ 	else
+ 		con->flags |= NG_HCI_CON_NOTIFY_SCO;
+ 
++	con->flags |= NG_HCI_CON_LE_DEFERRED;
+ 	con->state = NG_HCI_CON_W4_CONN_COMPLETE;
+ 	ng_hci_con_timeout(con);
+ 
+-	/* 
+-	 * Queue and send HCI command 
+-	 */
+-
+-	NG_BT_MBUFQ_ENQUEUE(&unit->cmdq, m);
+-	if (!(unit->state & NG_HCI_UNIT_COMMAND_PENDING))
+-		error = ng_hci_send_command(unit);
++	ng_hci_le_initiate(unit, 1);
+ out:
+ 	if (item != NULL)
+ 		NG_FREE_ITEM(item);
+ 
+ 	return (error);
+-} /* ng_hci_lp_acl_con_req */
++} /* ng_hci_lp_le_con_req */
+ 
+ /*
+  * Process LP_DisconnectReq event from the upper layer protocol
+@@ -1141,6 +1103,89 @@
+ } /* ng_hci_lp_discon_ind */
+ 
+ /*
++ * Process LP_LEConUpdateReq from the upper layer protocol: send
++ * HCI_LE_Connection_Update (Vol 4 Part E, 7.8.18) for an open LE
++ * connection on which we are Central. The parameters were checked by the
++ * upper layer; the controller checks them again.
++ */
++
++int
++ng_hci_lp_le_con_update_req(ng_hci_unit_p unit, item_p item,
++    hook_p hook __unused)
++{
++	struct le_con_update_req {
++		ng_hci_cmd_pkt_t			hdr;
++		ng_hci_le_connection_update_cp		cp;
++	} __attribute__ ((packed))	*req = NULL;
++	ng_hci_lp_le_con_update_req_ep	*ep = NULL;
++	ng_hci_unit_con_p		 con = NULL;
++	struct mbuf			*m = NULL;
++	int				 error = 0;
++
++	if ((unit->state & NG_HCI_UNIT_READY) != NG_HCI_UNIT_READY) {
++		error = ENXIO;
++		goto out;
++	}
++
++	if (NGI_MSG(item)->header.arglen != sizeof(*ep)) {
++		NG_HCI_ALERT(
++"%s: %s - invalid LP_LEConUpdateReq message size=%d\n",
++			__func__, NG_NODE_NAME(unit->node),
++			NGI_MSG(item)->header.arglen);
++
++		error = EMSGSIZE;
++		goto out;
++	}
++
++	ep = (ng_hci_lp_le_con_update_req_ep *)(NGI_MSG(item)->data);
++
++	con = ng_hci_con_by_handle(unit, ep->con_handle);
++	if (con == NULL ||
++	    (con->link_type != NG_HCI_LINK_LE_PUBLIC &&
++	     con->link_type != NG_HCI_LINK_LE_RANDOM) ||
++	    con->state != NG_HCI_CON_OPEN ||
++	    con->role != NG_HCI_ROLE_MASTER) {
++		NG_HCI_ERR(
++"%s: %s - no open LE connection as Central, handle=%d\n",
++			__func__, NG_NODE_NAME(unit->node), ep->con_handle);
++
++		error = EINVAL;
++		goto out;
++	}
++
++	MGETHDR(m, M_NOWAIT, MT_DATA);
++	if (m == NULL) {
++		error = ENOBUFS;
++		goto out;
++	}
++
++	m->m_pkthdr.len = m->m_len = sizeof(*req);
++	req = mtod(m, struct le_con_update_req *);
++	bzero(req, sizeof(*req));
++	req->hdr.type = NG_HCI_CMD_PKT;
++	req->hdr.length = sizeof(req->cp);
++	req->hdr.opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LE,
++			NG_HCI_OCF_LE_CONNECTION_UPDATE));
++
++	req->cp.connection_handle = htole16(con->con_handle);
++	req->cp.conn_interval_min = htole16(ep->interval_min);
++	req->cp.conn_interval_max = htole16(ep->interval_max);
++	req->cp.conn_latency = htole16(ep->latency);
++	req->cp.supervision_timeout = htole16(ep->timeout);
++	/* As for new connections (ng_hci_le_send_create) */
++	req->cp.minimum_ce_length = htole16(1);
++	req->cp.maximum_ce_length = htole16(1);
++
++	NG_BT_MBUFQ_ENQUEUE(&unit->cmdq, m);
++	if (!(unit->state & NG_HCI_UNIT_COMMAND_PENDING))
++		error = ng_hci_send_command(unit);
++out:
++	NG_FREE_ITEM(item);
++
++	return (error);
++} /* ng_hci_lp_le_con_update_req */
++
++/*
+  * Process LP_QoSReq action from the upper layer protocol
+  */
+ 
+@@ -1411,6 +1456,19 @@
+ 		break;
+ 
+ 	case NG_HCI_CON_W4_CONN_COMPLETE:
++		/*
++		 * An LE Create Connection the controller is still working
++		 * on stays pending there until cancelled (Vol 4 Part E,
++		 * 7.8.13), refusing every other one meanwhile. Its
++		 * LE Connection Complete event (0x02, Unknown Connection
++		 * Identifier) then ends the initiation.
++		 */
++		if ((con->link_type == NG_HCI_LINK_LE_PUBLIC ||
++		     con->link_type == NG_HCI_LINK_LE_RANDOM) &&
++		    !(con->flags & NG_HCI_CON_LE_DEFERRED) &&
++		    unit->le_initiating && !unit->le_background)
++			ng_hci_le_cancel(unit);
++
+ 		ng_hci_lp_con_cfm(con, 0xee);
+ 		break;
+ 
+@@ -1422,4 +1480,184 @@
+ 	}
+ 
+ 	ng_hci_free_con(con);
++
++	/* A deferred request, or the background connection, may go now. */
++	ng_hci_le_initiate(unit, 1);
+ } /* ng_hci_process_con_timeout */
++
++/*
++ * LE connection initiation.
++ *
++ * The controller takes one LE Create Connection at a time (Vol 4 Part E,
++ * 7.8.12: Command Disallowed while one is pending). unit->le_initiating says
++ * one of ours is pending there (sent or still queued), and unit->le_background
++ * that it is the background one, with Initiator_Filter_Policy 0x01. Every LE
++ * Connection Complete event ends the pending one, as does a Command Status
++ * event refusing it.
++ */
++
++/* Queue LE Create Connection: to con, or, with con NULL, the background one. */
++static int
++ng_hci_le_send_create(ng_hci_unit_p unit, ng_hci_unit_con_p con)
++{
++	struct le_con_req {
++		ng_hci_cmd_pkt_t		 hdr;
++		ng_hci_le_create_connection_cp	 cp;
++	} __attribute__ ((packed))		*req = NULL;
++	struct mbuf				*m = NULL;
++
++	MGETHDR(m, M_NOWAIT, MT_DATA);
++	if (m == NULL)
++		return (ENOBUFS);
++
++	m->m_pkthdr.len = m->m_len = sizeof(*req);
++	req = mtod(m, struct le_con_req *);
++	bzero(req, sizeof(*req));
++	req->hdr.type = NG_HCI_CMD_PKT;
++	req->hdr.length = sizeof(req->cp);
++	req->hdr.opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LE,
++					NG_HCI_OCF_LE_CREATE_CONNECTION));
++
++	req->cp.own_address_type = 0;
++	if (con != NULL) {
++		bcopy(&con->bdaddr, &req->cp.peer_addr,
++			sizeof(req->cp.peer_addr));
++		req->cp.peer_addr_type =
++			(con->link_type == NG_HCI_LINK_LE_RANDOM)? 1 : 0;
++		req->cp.scan_interval = htole16(4);
++		req->cp.scan_window = htole16(4);
++		req->cp.filter_policy = 0;
++	} else {
++		/*
++		 * The peer address is ignored: the Filter Accept List
++		 * decides. Scanning 30 ms in every 60 ms (units of
++		 * 0.625 ms), so a device that wakes up is found within a
++		 * few advertising events without scanning all the time.
++		 */
++		req->cp.scan_interval = htole16(0x0060);
++		req->cp.scan_window = htole16(0x0030);
++		req->cp.filter_policy = 1;
++	}
++	/*
++	 * 7.5 to 15 ms, no latency: HOGP's Default mode (HOGP v1.2,
++	 * Table 7.4); a device asks for others with a Connection
++	 * Parameter Update Request. A lost link is noticed after 2 s
++	 * instead of the maximum, 32 s (Vol 4 Part E, 7.8.12), so the
++	 * device can connect again sooner.
++	 */
++	req->cp.conn_interval_min = htole16(0x0006);
++	req->cp.conn_interval_max = htole16(0x000c);
++	req->cp.conn_latency = htole16(0);
++	req->cp.supervision_timeout = htole16(0x00c8);
++	req->cp.min_ce_length = htole16(1);
++	req->cp.max_ce_length = htole16(1);
++
++	NG_BT_MBUFQ_ENQUEUE(&unit->cmdq, m);
++	unit->le_initiating = 1;
++	unit->le_background = (con == NULL)? 1 : 0;
++
++	if (!(unit->state & NG_HCI_UNIT_COMMAND_PENDING))
++		ng_hci_send_command(unit);
++
++	return (0);
++} /* ng_hci_le_send_create */
++
++/* Whether an LE Create Connection waits in the command queue, not yet sent. */
++int
++ng_hci_le_create_queued(ng_hci_unit_p unit)
++{
++	struct mbuf	*m;
++
++	for (m = unit->cmdq.head; m != NULL; m = m->m_nextpkt)
++		if (m->m_len >= sizeof(ng_hci_cmd_pkt_t) &&
++		    mtod(m, ng_hci_cmd_pkt_t *)->opcode ==
++		    htole16(NG_HCI_OPCODE(NG_HCI_OGF_LE,
++		    NG_HCI_OCF_LE_CREATE_CONNECTION)))
++			return (1);
++
++	return (0);
++} /* ng_hci_le_create_queued */
++
++/* Queue LE Create Connection Cancel for the pending initiation. */
++void
++ng_hci_le_cancel(ng_hci_unit_p unit)
++{
++	ng_hci_cmd_pkt_t	*hdr = NULL;
++	struct mbuf		*m = NULL;
++
++	MGETHDR(m, M_NOWAIT, MT_DATA);
++	if (m == NULL)
++		return;
++
++	m->m_pkthdr.len = m->m_len = sizeof(*hdr);
++	hdr = mtod(m, ng_hci_cmd_pkt_t *);
++	hdr->type = NG_HCI_CMD_PKT;
++	hdr->length = 0;
++	hdr->opcode = htole16(NG_HCI_OPCODE(NG_HCI_OGF_LE,
++				NG_HCI_OCF_LE_CREATE_CONNECTION_CANCEL));
++
++	NG_BT_MBUFQ_ENQUEUE(&unit->cmdq, m);
++	unit->le_background = 0;
++
++	if (!(unit->state & NG_HCI_UNIT_COMMAND_PENDING))
++		ng_hci_send_command(unit);
++} /* ng_hci_le_cancel */
++
++/*
++ * Start the next LE initiation if none is pending: the oldest deferred
++ * request or, if background is set and auto-connect is on, the background
++ * connection. If the pending one is the background connection and a request
++ * waits, cancel it: its LE Connection Complete event comes back here.
++ */
++void
++ng_hci_le_initiate(ng_hci_unit_p unit, int background)
++{
++	ng_hci_unit_con_p	con = NULL, oldest = NULL;
++
++	if ((unit->state & NG_HCI_UNIT_READY) != NG_HCI_UNIT_READY)
++		return;
++
++	/* New descriptors go at the head of the list: the last is oldest. */
++	LIST_FOREACH(con, &unit->con_list, next)
++		if (con->state == NG_HCI_CON_W4_CONN_COMPLETE &&
++		    (con->flags & NG_HCI_CON_LE_DEFERRED))
++			oldest = con;
++
++	if (unit->le_initiating) {
++		if (oldest != NULL && unit->le_background)
++			ng_hci_le_cancel(unit);
++		return;
++	}
++
++	if (oldest != NULL) {
++		if (ng_hci_le_send_create(unit, oldest) == 0)
++			oldest->flags &= ~NG_HCI_CON_LE_DEFERRED;
++		return;
++	}
++
++	if (background && unit->le_autoconnect)
++		ng_hci_le_send_create(unit, NULL);
++} /* ng_hci_le_initiate */
++
++/* NGM_HCI_NODE_SET_LE_AUTOCONNECT */
++int
++ng_hci_le_set_autoconnect(ng_hci_unit_p unit, int on)
++{
++	unit->le_autoconnect = on? 1 : 0;
++
++	if (on)
++		ng_hci_le_initiate(unit, 1);
++	else if (unit->le_initiating && unit->le_background)
++		ng_hci_le_cancel(unit);
++
++	return (0);
++} /* ng_hci_le_set_autoconnect */
++
++/* The controller has forgotten everything (HCI_Reset, or it went away). */
++void
++ng_hci_le_reset(ng_hci_unit_p unit)
++{
++	unit->le_autoconnect = 0;
++	unit->le_initiating = 0;
++	unit->le_background = 0;
++} /* ng_hci_le_reset */
+--- a/sys/netgraph/bluetooth/hci/ng_hci_ulpi.h
++++ b/sys/netgraph/bluetooth/hci/ng_hci_ulpi.h
+@@ -46,10 +46,16 @@
+ int  ng_hci_lp_con_rsp                   (ng_hci_unit_p, item_p, hook_p);
+ int  ng_hci_lp_discon_ind                (ng_hci_unit_con_p, int);
+ int  ng_hci_lp_qos_req                   (ng_hci_unit_p, item_p, hook_p);
++int  ng_hci_lp_le_con_update_req         (ng_hci_unit_p, item_p, hook_p);
+ int  ng_hci_lp_qos_cfm                   (ng_hci_unit_con_p, int);
+ int  ng_hci_lp_qos_ind                   (ng_hci_unit_con_p);
+ int  ng_hci_lp_enc_change                (ng_hci_unit_con_p, int);
+ 
+ void ng_hci_process_con_timeout          (node_p, hook_p, void *, int);
++int  ng_hci_le_set_autoconnect           (ng_hci_unit_p, int);
++void ng_hci_le_initiate                  (ng_hci_unit_p, int);
++void ng_hci_le_reset                     (ng_hci_unit_p);
++void ng_hci_le_cancel                    (ng_hci_unit_p);
++int  ng_hci_le_create_queued             (ng_hci_unit_p);
+ 
+ #endif /* ndef _NETGRAPH_HCI_ULPI_H_ */
+--- a/sys/netgraph/bluetooth/hci/ng_hci_var.h
++++ b/sys/netgraph/bluetooth/hci/ng_hci_var.h
+@@ -138,6 +138,16 @@
+ 	ng_hci_node_packet_mask_ep	packet_mask;	/* packet mask */
+ 	ng_hci_node_role_switch_ep	role_switch;	/* role switch */
+ 
++	/*
++	 * LE connection initiation. The controller takes one LE Create
++	 * Connection at a time (Vol 4 Part E, 7.8.12), so requested
++	 * connections wait their turn (NG_HCI_CON_LE_DEFERRED) and the
++	 * background one (le_autoconnect) runs only while nothing else does.
++	 */
++	ng_hci_node_le_autoconnect_ep	le_autoconnect;	/* setting */
++	u_int8_t			le_initiating;	/* one is pending */
++	u_int8_t			le_background;	/* and it is ours */
++
+ 	ng_hci_node_stat_ep		stat;           /* statistic */
+ #define NG_HCI_STAT_CMD_SENT(s)		(s).cmd_sent ++
+ #define NG_HCI_STAT_EVNT_RECV(s)	(s).evnt_recv ++
+@@ -165,6 +175,10 @@
+ } ng_hci_unit_t;
+ typedef ng_hci_unit_t *			ng_hci_unit_p;
+ 
++/* Controller error codes used here (Vol 1, Part F) */
++#define NG_HCI_ERR_UNKNOWN_CON_ID		0x02
++#define NG_HCI_ERR_CMD_DISALLOWED		0x0c
++
+ /* 
+  * Unit connection descriptor
+  */
+@@ -177,6 +191,7 @@
+ #define NG_HCI_CON_TIMEOUT_PENDING		(1 << 0)
+ #define NG_HCI_CON_NOTIFY_ACL			(1 << 1)
+ #define NG_HCI_CON_NOTIFY_SCO			(1 << 2)
++#define NG_HCI_CON_LE_DEFERRED			(1 << 3) /* not sent yet */
+ 
+ 	bdaddr_t			bdaddr;          /* remote address */
+ 	u_int16_t			con_handle;      /* con. handle */
+--- a/sys/netgraph/bluetooth/include/ng_btsocket.h
++++ b/sys/netgraph/bluetooth/include/ng_btsocket.h
+@@ -191,6 +191,16 @@
+ 	_IOWR('b', NGM_HCI_NODE_SET_ROLE_SWITCH, \
+ 		struct ng_btsocket_hci_raw_node_role_switch)
+ 
++struct ng_btsocket_hci_raw_node_le_autoconnect {
++	ng_hci_node_le_autoconnect_ep	le_autoconnect;
++};
++#define SIOC_HCI_RAW_NODE_GET_LE_AUTOCONNECT \
++	_IOWR('b', NGM_HCI_NODE_GET_LE_AUTOCONNECT, \
++		struct ng_btsocket_hci_raw_node_le_autoconnect)
++#define SIOC_HCI_RAW_NODE_SET_LE_AUTOCONNECT \
++	_IOWR('b', NGM_HCI_NODE_SET_LE_AUTOCONNECT, \
++		struct ng_btsocket_hci_raw_node_le_autoconnect)
++
+ /* Get list of HCI node names */
+ struct ng_btsocket_hci_raw_node_list_names {
+ 	u_int32_t	 num_names;
+--- a/sys/netgraph/bluetooth/include/ng_hci.h
++++ b/sys/netgraph/bluetooth/include/ng_hci.h
+@@ -544,6 +544,22 @@
+ 	uint8_t status;
+ 	uint8_t link_type; 
+ }ng_hci_lp_enc_change_ep;
++
++/*
++ * LE Connection Update Request: new parameters for an LE connection on
++ * which we are Central, which the HCI node passes to the controller with
++ * HCI_LE_Connection_Update (Vol 4 Part E, 7.8.18). Upper layers send it
++ * after accepting the Peripheral's L2CAP Connection Parameter Update
++ * Request (Vol 3 Part A, 4.20). Units as in 7.8.18. Not answered.
++ */
++#define NGM_HCI_LP_LE_CON_UPDATE_REQ		11 /* Upper -> HCI */
++typedef struct {
++	u_int16_t	con_handle;	/* connection handle */
++	u_int16_t	interval_min;	/* x 1.25 ms */
++	u_int16_t	interval_max;	/* x 1.25 ms */
++	u_int16_t	latency;	/* connection events */
++	u_int16_t	timeout;	/* x 10 ms */
++} ng_hci_lp_le_con_update_req_ep;
+ /**************************************************************************
+  **************************************************************************
+  **                    HCI node command/event parameters
+@@ -684,6 +700,20 @@
+ #define NGM_HCI_NODE_SET_ROLE_SWITCH		119 /* User -> HCI */
+ typedef u_int16_t	ng_hci_node_role_switch_ep;
+ 
++/*
++ * LE auto-connect: while set, the node keeps an LE Create Connection
++ * pending with Initiator_Filter_Policy 0x01 (Vol 4 Part E, 7.8.12), so the
++ * controller connects to whichever device on its Filter Accept List
++ * advertises first. The node cancels it for connections that upper layers
++ * request, and starts it again afterwards. Cleared by HCI_Reset. User
++ * space fills the Filter Accept List; it clears this before changing the
++ * list, since the list cannot change while such a connection is pending
++ * (7.8.16).
++ */
++#define NGM_HCI_NODE_GET_LE_AUTOCONNECT		120 /* HCI -> User */
++#define NGM_HCI_NODE_SET_LE_AUTOCONNECT		121 /* User -> HCI */
++typedef u_int16_t	ng_hci_node_le_autoconnect_ep;
++
+ #define	NGM_HCI_NODE_LIST_NAMES			200 /* HCI -> User */
+ 
+ /**************************************************************************
+@@ -2110,6 +2140,12 @@
+ 	u_int16_t	tx_pkt_len;
+ 	u_int8_t	air_mode;
+ } __attribute__ ((packed)) ng_hci_sync_con_compl_ep;
++
++#define NG_HCI_EVENT_ENC_KEY_REFRESH_COMPL	0x30
++typedef struct {
++	u_int8_t	status;     /* 0x00 - success */
++	u_int16_t	con_handle; /* connection handle */
++} __attribute__ ((packed)) ng_hci_enc_key_refresh_compl_ep;
+ 
+ #define	NG_HCI_EVENT_IO_CAPABILITY_REQUEST	0x31
+ typedef struct {
+--- a/sys/netgraph/bluetooth/l2cap/ng_l2cap_evnt.c
++++ b/sys/netgraph/bluetooth/l2cap/ng_l2cap_evnt.c
+@@ -357,12 +357,60 @@
+ 	return (0);
+ } /* ng_l2cap_process_signal_cmd */
+ /*Update Paramater Request*/
+-static int ng_l2cap_process_cmd_urq(ng_l2cap_con_p con, uint8_t ident)
++/*
++ * L2CAP_CONNECTION_PARAMETER_UPDATE_REQ (Vol 3 Part A, 4.20): a
++ * Peripheral asks for new connection parameters. Accept them and pass
++ * them to the controller (HCI_LE_Connection_Update), or reject them if
++ * they are out of range: the fields mean what they mean in
++ * LL_CONNECTION_PARAM_REQ (Vol 6 Part B, 2.4.2.16), with the ranges of
++ * HCI_LE_Connection_Update (Vol 4 Part E, 7.8.18). Answering "accepted"
++ * without passing them on, as before, left the device believing in
++ * parameters that were never used.
++ */
++static int
++ng_l2cap_process_cmd_urq(ng_l2cap_con_p con, uint8_t ident)
+ {
+-	/* We do not implement parameter negotiation for now. */
+-	send_l2cap_param_urs(con, ident, NG_L2CAP_UPDATE_PARAM_ACCEPT);
++	ng_l2cap_p			 l2cap = con->l2cap;
++	ng_l2cap_param_update_req_cp	 cp;
++	u_int16_t			 result = NG_L2CAP_UPDATE_PARAM_REJECT;
++
++	NG_L2CAP_M_PULLUP(con->rx_pkt, sizeof(cp));
++	if (con->rx_pkt == NULL)
++		return (send_l2cap_param_urs(con, ident, result));
++	bcopy(mtod(con->rx_pkt, caddr_t), &cp, sizeof(cp));
+ 	NG_FREE_M(con->rx_pkt);
+-	return 0;
++
++	cp.interval_min = le16toh(cp.interval_min);
++	cp.interval_max = le16toh(cp.interval_max);
++	cp.slave_latency = le16toh(cp.slave_latency);
++	cp.timeout_mpl = le16toh(cp.timeout_mpl);
++
++	/*
++	 * Intervals 0x0006-0x0C80 (x 1.25 ms), latency up to 0x01F3,
++	 * timeout 0x000A-0x0C80 (x 10 ms), and the timeout longer than
++	 * (1 + latency) x interval_max x 2 (7.8.18; no subrating), that is
++	 * 10 x timeout > 2.5 x (1 + latency) x interval_max.
++	 */
++	if ((con->linktype == NG_HCI_LINK_LE_PUBLIC ||
++	     con->linktype == NG_HCI_LINK_LE_RANDOM) &&
++	    cp.interval_min >= 0x0006 && cp.interval_max <= 0x0c80 &&
++	    cp.interval_min <= cp.interval_max &&
++	    cp.slave_latency <= 0x01f3 &&
++	    cp.timeout_mpl >= 0x000a && cp.timeout_mpl <= 0x0c80 &&
++	    4 * (u_int32_t)cp.timeout_mpl >
++	    (1 + (u_int32_t)cp.slave_latency) * cp.interval_max &&
++	    ng_l2cap_lp_le_con_update_req(con, &cp) == 0)
++		result = NG_L2CAP_UPDATE_PARAM_ACCEPT;
++
++	NG_L2CAP_INFO(
++"%s: %s - connection parameter update request, handle=%d, interval=%d-%d, " \
++"latency=%d, timeout=%d: %s\n",
++		__func__, NG_NODE_NAME(l2cap->node), con->con_handle,
++		cp.interval_min, cp.interval_max, cp.slave_latency,
++		cp.timeout_mpl, result == NG_L2CAP_UPDATE_PARAM_ACCEPT ?
++		"accepted" : "rejected");
++
++	return (send_l2cap_param_urs(con, ident, result));
+ }
+ 
+ static int ng_l2cap_process_cmd_urs(ng_l2cap_con_p con, uint8_t ident)
+@@ -561,8 +609,18 @@
+ 		goto reject;
+ 	}
+ 
+-	/* Verify CIDs and send reject if does not match */
+-	if (cmd->ch->scid != scid) {
++	/*
++	 * Verify CIDs and send reject if does not match.  Some devices put
++	 * zero in the scid of a response that refuses the connection or asks
++	 * to wait; the ident already says which request it answers.
++	 */
++	if (cmd->ch->scid != scid && scid == NG_L2CAP_NULL_CID &&
++	    result != NG_L2CAP_SUCCESS) {
++		NG_L2CAP_ERR(
++"%s: %s - L2CAP_ConnectRsp without scid, psm=%d, result=%d, status=%d\n",
++			__func__, NG_NODE_NAME(l2cap->node), cmd->ch->psm,
++			result, status);
++	} else if (cmd->ch->scid != scid) {
+ 		NG_L2CAP_ERR(
+ "%s: %s - unexpected L2CAP_ConnectRsp. Channel IDs do not match, scid=%d(%d)\n",
+ 			 __func__, NG_NODE_NAME(l2cap->node), cmd->ch->scid, 
+--- a/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.c
++++ b/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.c
+@@ -249,6 +249,21 @@
+ 	if (con == NULL)
+ 		return (ENOMEM);
+ 
++	/*
++	 * An LE connection is already established when it is announced:
++	 * there is nothing to accept (Vol 4 Part E, 7.7.65.1), and the HCI
++	 * node follows LP_ConnectInd with LP_ConnectCfm, which gives the
++	 * connection its handle. Answering with LP_ConnectRsp (as for
++	 * ACL, below) would find no connection waiting for one.
++	 */
++	if (ep->link_type == NG_HCI_LINK_LE_PUBLIC ||
++	    ep->link_type == NG_HCI_LINK_LE_RANDOM) {
++		con->state = NG_L2CAP_W4_LP_CON_CFM;
++		ng_l2cap_lp_timeout(con);
++
++		return (0);
++	}
++
+ 	/* Create and send LP_ConnectRsp event */
+ 	NG_MKMESSAGE(rsp, NGM_HCI_COOKIE, NGM_HCI_LP_CON_RSP,
+ 		sizeof(*rp), M_NOWAIT);
+@@ -405,6 +420,40 @@
+ 
+ 	return (error);
+ } /* ng_l2cap_lp_con_req */
++
++/*
++ * Send LP_LEConUpdateReq to the lower layer protocol, with parameters
++ * already checked and in host byte order.
++ */
++
++int
++ng_l2cap_lp_le_con_update_req(ng_l2cap_con_p con,
++    ng_l2cap_param_update_req_cp *cp)
++{
++	ng_l2cap_p			 l2cap = con->l2cap;
++	struct ng_mesg			*msg = NULL;
++	ng_hci_lp_le_con_update_req_ep	*ep = NULL;
++	int				 error = 0;
++
++	if (l2cap->hci == NULL || NG_HOOK_NOT_VALID(l2cap->hci))
++		return (ENOTCONN);
++
++	NG_MKMESSAGE(msg, NGM_HCI_COOKIE, NGM_HCI_LP_LE_CON_UPDATE_REQ,
++		sizeof(*ep), M_NOWAIT);
++	if (msg == NULL)
++		return (ENOMEM);
++
++	ep = (ng_hci_lp_le_con_update_req_ep *) (msg->data);
++	ep->con_handle = con->con_handle;
++	ep->interval_min = cp->interval_min;
++	ep->interval_max = cp->interval_max;
++	ep->latency = cp->slave_latency;
++	ep->timeout = cp->timeout_mpl;
++
++	NG_SEND_MSG_HOOK(error, l2cap->node, msg, l2cap->hci, 0);
++
++	return (error);
++} /* ng_l2cap_lp_le_con_update_req */
+ 
+ /*
+  * Process LP_QoSSetupCfm from the lower layer protocol
+--- a/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.h
++++ b/sys/netgraph/bluetooth/l2cap/ng_l2cap_llpi.h
+@@ -40,6 +40,8 @@
+ int  ng_l2cap_lp_con_ind             (ng_l2cap_p, struct ng_mesg *);
+ int  ng_l2cap_lp_discon_ind          (ng_l2cap_p, struct ng_mesg *);
+ int  ng_l2cap_lp_qos_req             (ng_l2cap_p, u_int16_t, ng_l2cap_flow_p);
++int  ng_l2cap_lp_le_con_update_req   (ng_l2cap_con_p,
++				      ng_l2cap_param_update_req_cp *);
+ int  ng_l2cap_lp_qos_cfm             (ng_l2cap_p, struct ng_mesg *);
+ int  ng_l2cap_lp_qos_ind             (ng_l2cap_p, struct ng_mesg *);
+ int  ng_l2cap_lp_enc_change             (ng_l2cap_p, struct ng_mesg *);
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_hci_raw.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_hci_raw.c
+@@ -1345,6 +1345,28 @@
+ 			error = EPERM;
+ 		} break;
+ 
++	case SIOC_HCI_RAW_NODE_GET_LE_AUTOCONNECT: {
++		struct ng_btsocket_hci_raw_node_le_autoconnect	*p =
++			(struct ng_btsocket_hci_raw_node_le_autoconnect *) data;
++
++		error = ng_btsocket_hci_raw_send_sync_ngmsg(pcb, path,
++				NGM_HCI_NODE_GET_LE_AUTOCONNECT,
++				&p->le_autoconnect, sizeof(p->le_autoconnect));
++		} break;
++
++	case SIOC_HCI_RAW_NODE_SET_LE_AUTOCONNECT: {
++		struct ng_btsocket_hci_raw_node_le_autoconnect	*p =
++			(struct ng_btsocket_hci_raw_node_le_autoconnect *) data;
++
++		if (pcb->flags & NG_BTSOCKET_HCI_RAW_PRIVILEGED)
++			error = ng_btsocket_hci_raw_send_ngmsg(path,
++					NGM_HCI_NODE_SET_LE_AUTOCONNECT,
++					&p->le_autoconnect,
++					sizeof(p->le_autoconnect));
++		else
++			error = EPERM;
++		} break;
++
+ 	case SIOC_HCI_RAW_NODE_LIST_NAMES: {
+ 		struct ng_btsocket_hci_raw_node_list_names	*nl =
+ 			(struct ng_btsocket_hci_raw_node_list_names *) data;
