@@ -1,0 +1,44 @@
+--- a/sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c
++++ b/sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c
+@@ -177,16 +177,6 @@
+ SYSCTL_INT(_net_bluetooth, OID_AUTO, usb_isoc_lazy, CTLFLAG_RWTUN | CTLFLAG_MPSAFE,
+     &ng_usb_isoc_lazy, 0, "run isochronous transfers only while SCO links are open");
+ 
+-/*
+- * Alternate setting for the isochronous (SCO) interface.  -1 selects the
+- * setting with the largest packet size (old behaviour).  A single CVSD
+- * 16-bit voice channel needs alt setting 2 (17 bytes/frame), like Linux.
+- */
+-static int ng_usb_isoc_alt = -1;
+-
+-SYSCTL_INT(_net_bluetooth, OID_AUTO, usb_isoc_alt, CTLFLAG_RWTUN | CTLFLAG_MPSAFE,
+-    &ng_usb_isoc_alt, 0, "isochronous interface alternate setting (-1 = largest)");
+-
+ /* Queue length */
+ static const struct ng_parse_struct_field	ng_ubt_node_qlen_type_fields[] =
+ {
+@@ -802,11 +792,6 @@
+ 				alt_index = j;
+ 			}
+ 		}
+-	}
+-
+-	if (ng_usb_isoc_alt >= 0 && wMaxPacketSize > 0) {
+-		alt_index = ng_usb_isoc_alt;
+-		UBT_INFO(sc, "using isoc alternate setting %d\n", alt_index);
+ 	}
+ 
+ 	if (ng_usb_isoc_alt >= 0 && wMaxPacketSize > 0) {
+--- a/sys/netgraph/bluetooth/drivers/ubt/ng_ubt_var.h
++++ b/sys/netgraph/bluetooth/drivers/ubt/ng_ubt_var.h
+@@ -142,6 +142,10 @@
+ 	/* SCO data */
+ 	struct ng_bt_mbufq	sc_scoq;	/* SCO data queue */
+ 	struct mbuf		*sc_isoc_in_buffer; /* SCO reassembly buffer */
++#define	UBT_MAX_SCO_LINKS	4
++	uint16_t		sc_sco_handle[UBT_MAX_SCO_LINKS]; /* open SCO/eSCO links */
++	int			sc_sco_num;	/* number of open SCO links */
++	int			sc_isoc_running; /* isoc xfers started */
+ 
+ 	/* Netgraph specific */
+ 	node_p			sc_node;	/* pointer back to node */

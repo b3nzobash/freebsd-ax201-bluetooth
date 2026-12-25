@@ -1,0 +1,97 @@
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_rfcomm.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_rfcomm.c
+@@ -1079,7 +1079,9 @@
+ {
+ 	mtx_assert(&s->session_mtx, MA_OWNED);
+ 
+-	if (s->l2so->so_rcv.sb_state & SBS_CANTRCVMORE) {
++	/* A listening socket has no receive buffer to look at */
++	if (s->state != NG_BTSOCKET_RFCOMM_SESSION_LISTENING &&
++	    (s->l2so->so_rcv.sb_state & SBS_CANTRCVMORE)) {
+ 		NG_BTSOCKET_RFCOMM_INFO(
+ "%s: L2CAP connection has been terminated, so=%p, so_state=%#x, so_count=%d, " \
+ "state=%d, flags=%#x\n", __func__, s->l2so, s->l2so->so_state, 
+@@ -1344,6 +1346,15 @@
+ 		error = solisten(s->l2so, 10, td);
+ 		if (error != 0)
+ 			goto bad;
++
++		/*
++		 * solisten() drops the socket buffers and their upcalls set
++		 * above.  Without an upcall of its own nobody would accept
++		 * incoming connections.
++		 */
++		SOLISTEN_LOCK(s->l2so);
++		solisten_upcall_set(s->l2so, ng_btsocket_rfcomm_upcall, NULL);
++		SOLISTEN_UNLOCK(s->l2so);
+ 	} else {
+ 		s->flags = NG_BTSOCKET_RFCOMM_SESSION_INITIATOR;
+ 		s->state = NG_BTSOCKET_RFCOMM_SESSION_CONNECTING;
+@@ -1452,6 +1463,12 @@
+ 					sizeof(struct rfcomm_frame_hdr) - 1 - 1;
+ 
+ 			mtx_unlock(&s->session_mtx);
++
++			/*
++			 * The first frame may have come before the upcalls
++			 * were set, and this pass has missed the new session.
++			 */
++			(void)ng_btsocket_rfcomm_task_wakeup();
+ 		} else {
+ 			NG_BTSOCKET_RFCOMM_ALERT(
+ "%s: Failed to create new RFCOMM session, error=%d\n", __func__, error);
+@@ -1538,7 +1555,7 @@
+ {
+ 	struct mbuf	*m = NULL;
+ 	struct uio	 uio;
+-	int		 more, flags, error;
++	int		 flags, error;
+ 
+ 	mtx_assert(&s->session_mtx, MA_OWNED);
+ 
+@@ -1558,14 +1575,14 @@
+ 	}
+ 
+ 	/*
+-	 * Read all packets from the L2CAP socket. 
+-	 * XXX FIXME/VERIFY is that correct? For now use m->m_nextpkt as
+-	 * indication that there is more packets on the socket's buffer.
+-	 * Also what should we use in uio.uio_resid?
++	 * Read all packets from the L2CAP socket, until it has no more:
++	 * soreceive() clears m_nextpkt, so that does not tell, and one wakeup
++	 * may stand for several packets.
++	 * XXX what should we use in uio.uio_resid?
+ 	 * May be s->mtu + sizeof(struct rfcomm_frame_hdr) + 1 + 1?
+ 	 */
+ 
+-	for (more = 1; more; ) {
++	for (;;) {
+ 		/* Try to get next packet from socket */
+ 		bzero(&uio, sizeof(uio));
+ /*		uio.uio_td = NULL; */
+@@ -1577,7 +1594,7 @@
+ 		    (struct mbuf **) NULL, &flags);
+ 		if (error != 0) {
+ 			if (error == EWOULDBLOCK)
+-				return (0); /* XXX can happen? */
++				return (0); /* that was all */
+ 
+ 			NG_BTSOCKET_RFCOMM_ERR(
+ "%s: Could not receive data from L2CAP socket, error=%d\n", __func__, error);
+@@ -1585,13 +1602,12 @@
+ 			return (error);
+ 		}
+ 
+-		more = (m->m_nextpkt != NULL);
+-		m->m_nextpkt = NULL;
++		if (m == NULL)
++			return (0); /* the peer has closed the channel */
+ 
+ 		ng_btsocket_rfcomm_receive_frame(s, m);
+ 	}
+-
+-	return (0);
++	/* NOT REACHED */
+ } /* ng_btsocket_rfcomm_session_receive */
+ 
+ /*

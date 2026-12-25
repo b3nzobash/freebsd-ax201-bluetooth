@@ -1,0 +1,126 @@
+--- a/sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c
++++ b/sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c
+@@ -1020,6 +1020,8 @@
+ 	sc->sc_isoc_running = on;
+ 
+ 	if (on) {
++		/* what the previous link left behind is not ours */
++		NG_FREE_M(sc->sc_isoc_in_buffer);
+ 		UBT_INFO(sc, "starting isoc transfers (%d SCO links)\n",
+ 		    sc->sc_sco_num);
+ 		ubt_xfer_start(sc, UBT_IF_1_ISOC_DT_RD1);
+@@ -1394,6 +1396,23 @@
+ } /* ubt_isoc_read_callback */
+ 
+ /*
++ * Does this SCO header belong to one of the open links?
++ */
++static int
++ubt_sco_header_valid(struct ubt_softc *sc, const ng_hci_scodata_pkt_t *h)
++{
++	uint16_t	handle = le16toh(h->con_handle) & 0x0fff;
++	int		i;
++
++	if (h->length == 0)
++		return (0);
++	for (i = 0; i < sc->sc_sco_num; i++)
++		if (sc->sc_sco_handle[i] == handle)
++			return (1);
++	return (0);
++}
++
++/*
+  * Helper function. Called from ubt_isoc_read_callback() to read
+  * SCO data from one frame.
+  * USB context.
+@@ -1405,12 +1424,13 @@
+ 	struct ubt_softc	*sc = usbd_xfer_softc(xfer);
+ 	struct usb_page_cache	*pc;
+ 	struct mbuf		*m;
+-	int			len, want, got, total;
++	int			len, want, got, total, offset;
+ 
+ 	/* Get existing SCO reassembly buffer */
+ 	pc = usbd_xfer_get_frame(xfer, 0);
+ 	m = sc->sc_isoc_in_buffer;
+ 	total = usbd_xfer_frame_len(xfer, frame_no);
++	offset = frame_no * usbd_xfer_max_framelen(xfer);
+ 
+ 	/* While we have data in the frame */
+ 	while (total > 0) {
+@@ -1449,12 +1469,28 @@
+ 		if (got + len > want)
+ 			len = want - got;
+ 
+-		usbd_copy_out(pc, frame_no * usbd_xfer_max_framelen(xfer),
++		usbd_copy_out(pc, offset,
+ 			mtod(m, uint8_t *) + m->m_pkthdr.len, len);
+ 
+ 		m->m_pkthdr.len += len;
+ 		m->m_len += len;
+ 		total -= len;
++		offset += len;
++
++		/*
++		 * There is nothing in the stream that marks the start of a
++		 * packet, so a lost frame leaves us in the middle of one.
++		 * A header without a known link tells: drop the frame and
++		 * look for the header at the start of the next one, where
++		 * the controller puts it.
++		 */
++		if (got < sizeof(ng_hci_scodata_pkt_t) &&
++		    m->m_pkthdr.len == sizeof(ng_hci_scodata_pkt_t) &&
++		    !ubt_sco_header_valid(sc, mtod(m, ng_hci_scodata_pkt_t *))) {
++			UBT_STAT_IERROR(sc);
++			NG_FREE_M(m);
++			break;
++		}
+ 
+ 		/* Check if we got everything we wanted, if not - continue */
+ 		if (got != want)
+--- a/sys/netgraph/bluetooth/socket/ng_btsocket_sco.c
++++ b/sys/netgraph/bluetooth/socket/ng_btsocket_sco.c
+@@ -1724,8 +1724,17 @@
+ 
+ 	mtx_assert(&pcb->pcb_mtx, MA_OWNED);
+ 
+-	while (pcb->rt->pending < pcb->rt->num_pkts &&
+-	       sbavail(&pcb->so->so_snd) > 0) {
++	/*
++	 * Send only the first record.  It stays at the head of the send queue
++	 * until NGM_HCI_SYNC_CON_QUEUE reports it completed, so looping here
++	 * would transmit the same record again and again.  We are only called
++	 * when this socket has nothing in flight.
++	 */
++	do {
++		if (pcb->rt->pending >= pcb->rt->num_pkts ||
++		    sbavail(&pcb->so->so_snd) == 0)
++			break;
++
+ 		/* Get a copy of the first packet on send queue */
+ 		m = m_dup(pcb->so->so_snd.sb_mb, M_NOWAIT);
+ 		if (m == NULL) {
+@@ -1750,15 +1759,17 @@
+ 		hdr->con_handle = htole16(NG_HCI_MK_CON_HANDLE(pcb->con_handle, 0, 0));
+ 		hdr->length = m->m_pkthdr.len - sizeof(*hdr);
+ 
+-		/* Send packet */
++		/*
++		 * Send packet.  Count it first: the completion message may be
++		 * processed by another thread before we get back here.
++		 */
++		pcb->rt->pending ++;
+ 		NG_SEND_DATA_ONLY(error, pcb->rt->hook, m);
+ 		if (error != 0)
+-			break;
++			pcb->rt->pending --;
++	} while (0);
+ 
+-		pcb->rt->pending ++;
+-	}
+-
+-	return ((pcb->rt->pending > 0)? 0 : error);
++	return (error);
+ } /* ng_btsocket_sco_send2 */
+ 
+ /*

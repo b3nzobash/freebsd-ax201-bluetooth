@@ -195,9 +195,42 @@ hfp_send(const char *s)
 		hfp_log(LOG_WARNING, "hfp: rfcomm write failed: %m");
 }
 
+/* For bluezd, which shows it on the desktop */
+static void
+hfp_battery(int percent)
+{
+	char	path[64], tmp[72];
+	FILE	*f;
+
+	snprintf(path, sizeof(path), "/var/run/bt-battery.%s",
+	    bt_ntoa(&hfp.addr, NULL));
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	if ((f = fopen(tmp, "w")) == NULL)
+		return;
+	fprintf(f, "%d\n", percent);
+	if (fclose(f) == 0)
+		rename(tmp, path);
+}
+
+/* AT+IPHONEACCEV=<n>,<key>,<value>,...: key 1 is the battery, 0-9 */
+static void
+hfp_iphoneaccev(const char *p)
+{
+	int n, key, val, len;
+
+	if (sscanf(p, "%d%n", &n, &len) != 1)
+		return;
+	for (p += len; n > 0 && sscanf(p, ",%d,%d%n", &key, &val, &len) == 2;
+	    n--, p += len)
+		if (key == 1 && val >= 0 && val <= 9)
+			hfp_battery((val + 1) * 10);
+}
+
 static void
 hfp_at_command(char *cmd)
 {
+	int percent;
+
 	hfp_log(LOG_DEBUG, "hfp: HF -> %s", cmd);
 
 	if (strncmp(cmd, "AT+BRSF=", 8) == 0) {
@@ -223,7 +256,14 @@ hfp_at_command(char *cmd)
 		hfp_send("+COPS: 0,0,\"FreeBSD\"");
 		hfp_send("OK");
 	} else if (strncmp(cmd, "AT+XAPL=", 8) == 0) {
-		hfp_send("+XAPL=FreeBSD,0");
+		hfp_send("+XAPL=iPhone,2");	/* battery reports */
+		hfp_send("OK");
+	} else if (strncmp(cmd, "AT+IPHONEACCEV=", 15) == 0) {
+		hfp_iphoneaccev(cmd + 15);
+		hfp_send("OK");
+	} else if (sscanf(cmd, "AT+BIEV=2,%d", &percent) == 1) {
+		if (percent >= 0 && percent <= 100)
+			hfp_battery(percent);
 		hfp_send("OK");
 	} else if (strncmp(cmd, "AT+VGS", 6) == 0 ||
 	    strncmp(cmd, "AT+VGM", 6) == 0 ||
@@ -415,7 +455,7 @@ hfp_connect(const char *devname, int samplerate)
 	struct hostent *he;
 	const char *name;
 	socklen_t sl;
-	int channel, t;
+	int channel, error, t;
 
 	name = devname + sizeof(HFP_PREFIX) - 1;
 	if (!bt_aton(name, &hfp.addr)) {
@@ -442,7 +482,14 @@ hfp_connect(const char *devname, int samplerate)
 	if (hfp.rxq == NULL)
 		return (-1);
 
-	if (hfp_channel_lookup(&hfp.addr, &channel) != 0) {
+	/*
+	 * Headsets drop the connection when the music stream is closed; until
+	 * that is over the lookup fails.
+	 */
+	for (t = 0; (error = hfp_channel_lookup(&hfp.addr, &channel)) != 0 &&
+	    t != 4; t++)
+		usleep(250000);
+	if (error != 0) {
 		hfp_log(LOG_ERR, "hfp: %s has no Handsfree service", name);
 		goto fail;
 	}

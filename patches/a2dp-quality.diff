@@ -1,0 +1,138 @@
+--- a/lib/virtual_oss/bt/avdtp.c
++++ b/lib/virtual_oss/bt/avdtp.c
+@@ -488,7 +488,8 @@
+ 	if (cfg->allocm == ALLOC_SNR)
+ 		supBitpoolMax &= ~1;
+ 
+-	if (cfg->chmode == MODE_DUAL || cfg->chmode == MODE_MONO)
++	/* the bitpool of dual channel counts for each channel */
++	if (cfg->chmode == MODE_MONO)
+ 		supBitpoolMax /= 2;
+ 
+ 	if (cfg->bands == BANDS_4)
+@@ -513,6 +514,15 @@
+ 	} while (0);
+ 
+ auto_config_failed:
++	if (cfg->chmode == MODE_DUAL) {
++		cfg->chmode = MODE_JOINT;
++		cfg->bitpool = DEFAULT_MAXBPOOL;
++		goto retry;
++	}
++	if (cfg->chmode == MODE_JOINT) {
++		cfg->chmode = MODE_STEREO;
++		goto retry;
++	}
+ 	if (cfg->chmode == MODE_STEREO) {
+ 		cfg->chmode = MODE_MONO;
+ 		cfg->aacMode2 ^= 0x0C;
+--- a/lib/virtual_oss/bt/bt.c
++++ b/lib/virtual_oss/bt/bt.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include <sys/queue.h>
++#include <sys/param.h>
+ #include <sys/filio.h>
+ #include <sys/soundcard.h>
+ 
+@@ -46,9 +47,14 @@
+ #include "avdtp_signal.h"
+ #include "bt.h"
+ #include "hfp.h"
++#include <errno.h>
++#include <syslog.h>
+ 
+ #define	DPRINTF(...) printf("backend_bt: " __VA_ARGS__)
+ 
++/* create this file if a device cannot play dual channel SBC */
++#define	BT_COMPATIBLE	"/usr/local/etc/bluetooth-audio-compatible"
++
+ struct l2cap_info {
+ 	bdaddr_t laddr;
+ 	bdaddr_t raddr;
+@@ -464,12 +470,19 @@
+ 		break;
+ 	default:
+ 		cfg->aacMode2 &= 0xF4;
+-		cfg->chmode = MODE_STEREO;
++		/*
++		 * Dual channel gives every channel the whole bitpool that the
++		 * device allows: the best SBC there is.  avdtpAutoConfig()
++		 * falls back to joint stereo.
++		 */
++		cfg->chmode = isSink && access(BT_COMPATIBLE, F_OK) != 0 ?
++		    MODE_DUAL : MODE_JOINT;
+ 		break;
+ 	}
+ 
+ 	cfg->allocm = ALLOC_LOUDNESS;
+ 
++	/* maximum: 16 per subband and channel, twice that when shared */
+ 	if (cfg->chmode == MODE_MONO || cfg->chmode == MODE_DUAL)
+ 		tmpbitpool = 16;
+ 	else
+@@ -774,6 +787,45 @@
+ 	return (bt_receive(pbe->arg, ptr, len, 1));
+ }
+ 
++/*
++ * Keep the sound whole when the air is busy: if packets pile up, send smaller
++ * frames (any bitpool in the agreed range may follow any other), and go back
++ * to full quality once the link has been fine for a while.
++ */
++static void
++bt_adapt_bitpool(struct bt_config *cfg)
++{
++	static struct bt_config *owner;
++	static int full, calm, last_hc;
++	int queued, low;
++
++	if (owner != cfg || last_hc != cfg->hc) {	/* new connection */
++		owner = cfg;
++		last_hc = cfg->hc;
++		full = cfg->bitpool;
++		calm = 0;
++		syslog(LOG_NOTICE, "bt: SBC %s, bitpool %d",
++		    cfg->chmode == MODE_DUAL ? "dual channel" :
++		    cfg->chmode == MODE_JOINT ? "joint stereo" :
++		    cfg->chmode == MODE_STEREO ? "stereo" : "mono", full);
++	}
++	if (ioctl(cfg->fd, FIONWRITE, &queued) == -1)
++		return;
++	low = full / 2;
++	if (queued > 5 * cfg->mtu) {
++		if (cfg->bitpool > low && calm >= 0) {
++			cfg->bitpool = MAX(low, cfg->bitpool * 3 / 4);
++			syslog(LOG_NOTICE, "bt: link is busy, bitpool %d",
++			    cfg->bitpool);
++			calm = -8;	/* let the queue drain first */
++		} else
++			calm = MIN(calm + 1, 0);
++	} else if (cfg->bitpool < full && ++calm >= 200) {
++		cfg->bitpool++;		/* a step every two seconds */
++		calm = 0;
++	}
++}
++
+ static int
+ bt_play_sbc_transfer(struct voss_backend *pbe, void *ptr, int len)
+ {
+@@ -870,7 +922,8 @@
+ 			/* compute bytes left */
+ 			rem = cfg->mtu - cfg->mtu_offset;
+ 
+-			if (phdr->numFrames == 255 || rem < pkt_len) {
++			/* the header has four bits for the number of frames */
++			if (phdr->numFrames == 15 || rem < pkt_len) {
+ 				int xlen;
+ 
+ 				if (phdr->numFrames == 0)
+@@ -883,6 +936,7 @@
+ 					return (-1);
+ 
+ 				cfg->mtu_offset = 0;
++				bt_adapt_bitpool(cfg);	/* from the next frame on */
+ 				goto retry;
+ 			}
+ 			memcpy(cfg->mtu_data + cfg->mtu_offset, sbc->data, pkt_len);
